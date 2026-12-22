@@ -50,4 +50,10 @@ Use OAuth client credentials and POST /v1.0/users/{sender}/sendMail. Cache acces
 - Installation requires only Graph credentials, sender/recipient and standard host setup.
 
 ## Defaults and limitations
-60-second polling, five-minute global error email interval, progressive repeat cooldowns (15 minutes, 1 hour, 6 hours, then daily only), 24-hour inactivity reset, seven-day rolling retention and 08:00 daily reporting are initial implementation defaults, not user-mandated values. Generic log detection can miss errors or produce false positives. Journald retention must cover the report window; logs lost to rotation cannot be recovered. A complete host outage cannot be reported by this local utility. No implementation has been performed yet.
+60-second polling, five-minute global error email interval, progressive repeat cooldowns (15 minutes, 1 hour, 6 hours, then daily only), 24-hour inactivity reset, seven-day rolling retention and 08:00 daily reporting are initial implementation defaults, not user-mandated values. Generic log detection can miss errors or produce false positives. Journald retention must cover the report window; logs lost to rotation cannot be recovered. A complete host outage cannot be reported by this local utility.
+
+## Implementation status
+
+Phase 1 is implemented in `journal_reader.py` for Ubuntu 24.04 and newer. It reads forward in bounded batches, preserves multiline messages and Docker fragment metadata, and exposes a SQLite cursor checkpoint. A missing or invalid cursor produces a gap report and restarts the scan at the oldest retained entry, which can replay previously processed entries.
+
+Phase 2 detects application errors from structured severity fields and conventional text markers. SQLite groups errors by container and fingerprint, uses journal cursors to avoid counting replays twice, and commits each batch with its cursor. Each group retains one bounded excerpt. Occurrences expire after seven days, and the checkpoint survives cleanup.
