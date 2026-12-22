@@ -1,0 +1,45 @@
+[Unit]
+Description=Watch Docker journal logs and send alerts and daily reports
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=journal-watchdog
+Group=journal-watchdog
+SupplementaryGroups=systemd-journal
+EnvironmentFile=/etc/journal-watchdog/journal-watchdog.env
+ExecStart=/usr/bin/python3 -B /opt/journal-watchdog/monitor.py
+StandardOutput=journal
+StandardError=journal
+StateDirectory=journal-watchdog
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=10s
+RestartPreventExitStatus=78
+KillMode=mixed
+TimeoutStopSec=90s
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

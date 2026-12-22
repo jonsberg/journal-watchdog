@@ -36,6 +36,9 @@ _SECRET_FIELD = re.compile(
     re.IGNORECASE,
 )
 _BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
+_COOKIE_HEADER = re.compile(
+    r"(?<![\w-])((?:set-cookie|cookie)[ \t]*:[ \t]*)[^\r\n]*", re.IGNORECASE,
+)
 _MAX_EXCERPT = 4096
 
 
@@ -166,7 +169,12 @@ def _traceback_summary(message: str) -> str | None:
     return None
 
 
+def redact_cookie_headers(text: str) -> str:
+    return _COOKIE_HEADER.sub(r"\1<redacted>", text)
+
+
 def _redact(text: str) -> str:
+    text = redact_cookie_headers(text)
     text = _SECRET_FIELD.sub(r"\1<redacted>", text)
     text = _BEARER.sub("Bearer <redacted>", text)
     return text.encode("utf-8", errors="replace").decode("utf-8")

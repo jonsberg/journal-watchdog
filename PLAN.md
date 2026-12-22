@@ -57,3 +57,15 @@ Use OAuth client credentials and POST /v1.0/users/{sender}/sendMail. Cache acces
 Phase 1 is implemented in `journal_reader.py` for Ubuntu 24.04 and newer. It reads forward in bounded batches, preserves multiline messages and Docker fragment metadata, and exposes a SQLite cursor checkpoint. A missing or invalid cursor produces a gap report and restarts the scan at the oldest retained entry, which can replay previously processed entries.
 
 Phase 2 detects application errors from structured severity fields and conventional text markers. SQLite groups errors by container and fingerprint, uses journal cursors to avoid counting replays twice, and commits each batch with its cursor. Each group retains one bounded excerpt. Occurrences expire after seven days, and the checkpoint survives cleanup.
+
+Phase 3 adds `GraphMailer.from_env()` and `ErrorState.deliver_alerts(mailer)` for the monitor to call after polling. New occurrences enter the alert queue in the same transaction as the journal cursor. The outbox persists a plain-text batch across restarts. Graph acceptance advances the per-error cooldown and starts the global five-minute interval. Batches that reach the body size limit include counts for omitted groups, and those counts participate in the cooldown.
+
+Transient failures use exponential retry delays from one minute to one hour. Other HTTP failures retry hourly so a configuration fix can take effect. Longer `Retry-After` delays take precedence and survive restarts. A pending email expires when its oldest included occurrence reaches the seven-day retention boundary. Occurrences still within retention can then be included in a new batch. Alerts are queued for occurrences first committed with Phase 3 or later.
+
+Phase 4 adds `DailyReporter(database).deliver(reader, mailer)` for the monitor loop. It reads the journal directly from one local 08:00 boundary to the next, including on daylight-saving transition days. The report counts errors independently of alert delivery and highlights unavailable journal data, retention gaps, and interrupted scans. Journald can omit records without exposing a detectable gap.
+
+The first run sends the latest closed window. Later calls catch up one window at a time, oldest first, for windows that closed within the last seven days. The next report identifies any older windows skipped during catch-up. Each pending report is saved before sending, and Graph acceptance advances its independent reporting checkpoint.
+
+Phase 5 adds `monitor.py`, the hardened systemd unit, a blank credentials template, and installation and troubleshooting instructions in the README. The monitor polls every 60 seconds when caught up and processes backlogs in bounded cycles. Daily scans run independently of live polling.
+
+Phase 6 adds the standard-library suite under `tests/`. It uses journal and Graph fixtures, temporary SQLite databases, and mocked mail delivery. Run it with `python3 -B -m unittest discover -v`.
