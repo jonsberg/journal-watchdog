@@ -5,30 +5,13 @@ import json
 import os
 import re
 import time
-from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 class MailError(RuntimeError):
-    """A delivery failure with safe diagnostics and optional retry guidance."""
-
-    def __init__(
-        self, message: str, *, status: int | None = None,
-        transient: bool = True, retry_after: float = 0,
-    ):
-        super().__init__(message)
-        self.status = status
-        self.transient = transient
-        self.retry_after = retry_after
-
-
-def retry_delay_us(attempt: int, failure: MailError | None = None) -> int:
-    seconds = min(3600, 60 * 2 ** min(attempt - 1, 6))
-    if failure is not None:
-        seconds = max(seconds if failure.transient else 3600, failure.retry_after)
-    return int(seconds * 1_000_000)
+    """A safe diagnostic for a failed mail attempt."""
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -72,14 +55,7 @@ class GraphMailer:
             },
         }, ensure_ascii=False).encode("utf-8")
 
-        token = self._access_token()
-        try:
-            self._send(payload, token)
-        except MailError as exc:
-            if exc.status != 401 or exc.retry_after:
-                raise
-            self._refresh_at = 0
-            self._send(payload, self._access_token())
+        self._send(payload, self._access_token())
 
     def _send(self, payload: bytes, token: str) -> None:
         request = Request(self._send_url, data=payload, headers={
@@ -126,25 +102,9 @@ class GraphMailer:
         except HTTPError as exc:
             with exc:
                 status = exc.code
-                delay = _retry_after(exc.headers.get("Retry-After"))
-            raise MailError(
-                f"HTTP {status} from {endpoint}", status=status,
-                transient=status in (408, 429) or 500 <= status < 600,
-                retry_after=delay,
-            ) from None
+            if status == 401:
+                self._refresh_at = 0  # Refresh on the next independent attempt.
+            raise MailError(f"HTTP {status} from {endpoint}") from None
         except (URLError, OSError, http.client.HTTPException):
             raise MailError(f"Network failure contacting {endpoint}") from None
 
-
-def _retry_after(value: str | None) -> float:
-    if not value:
-        return 0
-    value = value.strip()
-    if value.isascii() and value.isdecimal():
-        # Delays longer than retention already outlive the pending email.
-        return min(int(value.lstrip("0")[:12] or "0"), 10**9)
-    try:
-        retry_at = parsedate_to_datetime(value).timestamp()
-        return max(0, retry_at - time.time())
-    except (ValueError, TypeError, OverflowError, OSError):
-        return 0

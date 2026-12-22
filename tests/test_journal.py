@@ -21,74 +21,28 @@ class JournalReaderTests(OfflineTestCase):
         self.run_journalctl = self.enterContext(patch("journal_reader.subprocess.run"))
         self.reader = JournalReader(batch_size=2)
 
-    def test_discovers_docker_preserves_fragments_and_advances_past_excluded_entries(self):
-        fragment = "ERROR start\nline two\u2028continued"
+    def test_window_discovers_docker_and_preserves_binary_and_multiline(self):
         self.run_journalctl.side_effect = [
-            output(
-                row("host", MESSAGE="ERROR host"),
-                row("first", CONTAINER_ID_FULL="full", CONTAINER_ID="short", CONTAINER_NAME="new",
-                    MESSAGE=fragment, LOG_LEVEL="ERROR", CONTAINER_PARTIAL_MESSAGE="true",
-                    CONTAINER_PARTIAL_ID="split", CONTAINER_PARTIAL_ORDINAL="1"),
-            ),
-            output(row("first"), row("self", CONTAINER_ID="excluded", MESSAGE="ERROR watchdog",
-                                     _SYSTEMD_UNIT="journal-watchdog.service")),
+            output(row("host", 1_000_000, MESSAGE="ERROR host"),
+                   row("docker", 1_500_000, CONTAINER_ID="app", MESSAGE=[[65, 255], "other"],
+                       CONTAINER_PARTIAL_ORDINAL="1")),
+            output(row("older", 999_999)),
+            output(row("docker", 1_500_000),
+                   row("self", 1_600_000, CONTAINER_ID="excluded", MESSAGE="ERROR watchdog",
+                       _SYSTEMD_UNIT="journal-watchdog.service")),
         ]
-        batch = self.reader.read()
-        self.assertTrue(batch.has_more)
-        self.assertEqual(batch.cursor, "first")
-        record, = batch.entries
-        self.assertEqual((record.container_id, record.container_name), ("full", "new"))
-        self.assertEqual(record.message, fragment)
-        self.assertEqual(record.severity_fields, {"LOG_LEVEL": "ERROR"})
-        self.assertTrue(record.partial_message)
-        self.assertEqual((record.partial_id, record.partial_ordinal), ("split", 1))
-
-        next_batch = self.reader.read(batch.cursor)
-        self.assertEqual(next_batch.entries, ())
-        self.assertEqual(next_batch.cursor, "self")
-        self.assertFalse(next_batch.has_more)
-        command = self.run_journalctl.call_args.args[0]
-        self.assertIn("--cursor=first", command)
-        self.assertIn("--lines=+3", command)
-
-    def test_reads_binary_and_repeated_message_values(self):
-        self.run_journalctl.return_value = output(
-            row("encoded", CONTAINER_ID="short", MESSAGE=[[65, 255], "other"],
-                CONTAINER_PARTIAL_LAST="true"),
-        )
-        record, = self.reader.read().entries
+        batches = list(self.reader.read_window(1_000_000, 2_000_000))
+        record, = [e for batch in batches for e in batch.entries]
         self.assertEqual(record.message, "A\ufffd\nother")
-        self.assertTrue(record.partial_last)
+        self.assertEqual(record.partial_ordinal, 1)
 
-    def test_invalid_or_rotated_cursor_restarts_at_oldest_with_gap(self):
-        cases = [
-            (CompletedProcess([], 1, "", "Failed to seek to cursor: Invalid argument"), "rejected"),
-            (output(row("nearby")), "no longer available"),
-        ]
-        for first_result, reason in cases:
-            with self.subTest(reason=reason):
-                self.run_journalctl.reset_mock()
-                self.run_journalctl.side_effect = [
-                    first_result, output(row("oldest", CONTAINER_ID="short", MESSAGE="ERROR test")),
-                ]
-                batch = self.reader.read("missing")
-                self.assertIn(reason, batch.gap)
-                self.assertEqual(batch.cursor, "oldest")
-                self.assertEqual(batch.entries[0].cursor, "oldest")
-                self.assertNotIn("--cursor=missing", self.run_journalctl.call_args.args[0])
-
-    def test_rejects_invalid_json_missing_cursor_and_unreliable_output(self):
-        for result, reason in (
-            (CompletedProcess([], 0, "{invalid", ""), "Invalid JSON"),
-            (output({"MESSAGE": "no cursor"}), "Missing cursor"),
-            (output(row("bad", at="bad", CONTAINER_ID="app", MESSAGE="ERROR x")), "Invalid timestamp"),
-            (CompletedProcess([], 0, "", "Could not read all journal files"), "Could not read"),
-            (CompletedProcess([], 1, "", "Permission denied"), "Permission denied"),
-        ):
-            with self.subTest(reason=reason):
+    def test_invalid_json_and_missing_cursor(self):
+        for result in (CompletedProcess([], 0, "{invalid", ""),
+                       output({"MESSAGE": "no cursor"})):
+            with self.subTest(result=result):
                 self.run_journalctl.return_value = result
-                with self.assertRaisesRegex(JournalReadError, reason):
-                    self.reader.read()
+                with self.assertRaises(JournalReadError):
+                    list(self.reader.read_window(1_000_000, 2_000_000))
 
     def test_window_paginates_without_double_counting_the_anchor_or_end_boundary(self):
         first = row("first", 1_000_000, CONTAINER_ID="app", MESSAGE="ERROR x")

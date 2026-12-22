@@ -2,7 +2,6 @@
 
 import json
 import os
-import sqlite3
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -61,40 +60,6 @@ class JournalReader:
             raise ValueError("batch_size must be positive")
         self.batch_size = batch_size
         self.unit = unit
-
-    def read(self, cursor: str | None = None) -> JournalBatch:
-        """Read the oldest retained entries or resume after a verified cursor.
-
-        The limit counts scanned journal records, including non-Docker entries.
-        Save the returned cursor only after handling the entries and any gap.
-        """
-        gap = None
-        if cursor is None:
-            rows = self._read_rows(self.batch_size)
-        else:
-            try:
-                # An inclusive seek lets us check the anchor. Journalctl may
-                # silently seek to a nearby entry when the anchor was rotated out.
-                rows = self._read_rows(self.batch_size + 1, cursor)
-            except _InvalidCursor:
-                rows = []
-                gap = "Journal rejected the saved cursor. Resuming at the oldest retained entry."
-
-            if rows and rows[0]["__CURSOR"] == cursor:
-                rows = rows[1:]
-            else:
-                if gap is None:
-                    gap = "Saved journal cursor is no longer available. Resuming at the oldest retained entry."
-                rows = self._read_rows(self.batch_size)
-                cursor = None
-
-        # Advance even when every scanned record was skipped by the filter.
-        return JournalBatch(
-            self._container_entries(rows),
-            rows[-1]["__CURSOR"] if rows else cursor,
-            gap,
-            has_more=len(rows) == self.batch_size,
-        )
 
     def read_window(self, start_us: int, end_us: int) -> Iterator[JournalBatch]:
         """Scan [start_us, end_us) without changing the live reader checkpoint."""
@@ -241,27 +206,3 @@ def _message_text(value: str | list) -> str:
         return "\n".join(_message_text(item) for item in value)
     raise ValueError("Unexpected MESSAGE type")
 
-
-class CursorStore:
-    """Persist the reader checkpoint in the caller's SQLite transaction."""
-
-    def __init__(self, connection: sqlite3.Connection):
-        self.connection = connection
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS journal_cursor (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                cursor TEXT
-            )"""
-        )
-        connection.execute("INSERT OR IGNORE INTO journal_cursor (id) VALUES (1)")
-
-    def load(self) -> str | None:
-        return self.connection.execute("SELECT cursor FROM journal_cursor WHERE id = 1").fetchone()[0]
-
-    def save(self, previous: str | None, cursor: str | None) -> None:
-        updated = self.connection.execute(
-            "UPDATE journal_cursor SET cursor = ? WHERE id = 1 AND cursor IS ?",
-            (cursor, previous),
-        )
-        if updated.rowcount != 1:
-            raise RuntimeError("The journal cursor changed while reading the batch")

@@ -1,109 +1,96 @@
-import os
 import sqlite3
-import time
-from contextlib import closing
-from datetime import timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from threading import Event
 from unittest.mock import Mock, patch
 
 import monitor
-from daily_report import DailyReporter
-from error_state import ErrorState
 from graph_mail import MailError
-from journal_reader import JournalBatch, JournalReadError
-from tests.support import NOW, SECOND, OfflineTestCase, entry
+from journal_reader import JournalBatch
+from tests.support import OfflineTestCase, entry, NOW, MINUTE, DAY
 
 
 class MonitorTests(OfflineTestCase):
-    def test_graph_backoff_blocks_both_mail_workers_across_restarts(self):
-        for first, status, retry_after, pause in (
-            ("alert", 429, 600, 600),
-            ("report", 429, 0, 60),
-            ("report", 503, 300, 300),
-        ):
-            with self.subTest(first=first, status=status):
-                with TemporaryDirectory() as temp:
-                    self._check_shared_backoff(Path(temp) / "state.sqlite", first, status, retry_after, pause)
+    def setUp(self):
+        super().setUp()
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript(monitor.SCHEMA)
+        self.reader = Mock()
+        self.mailer = Mock()
 
-    def _check_shared_backoff(self, database, first, status, retry_after, pause):
-        state = ErrorState(database)
-        reporter = DailyReporter(database, zone=timezone.utc)
-        reader = Mock()
-        reader.read.return_value = JournalBatch((entry(),), "record")
-        reader.read_window.return_value = [JournalBatch((), "quiet")]
-        state.poll(reader, now_us=NOW)
-        mailer = Mock()
-        mailer.send.side_effect = MailError(f"HTTP {status}", status=status, retry_after=retry_after)
-        with self.assertLogs(level="WARNING"):
-            if first == "alert":
-                self.assertFalse(state.deliver_alerts(mailer, clock=lambda: NOW))
-            else:
-                self.assertFalse(reporter.deliver(reader, mailer, clock=lambda: NOW))
-        mailer.send.assert_called_once()
+    def records(self, *entries):
+        self.reader.read_window.return_value = [JournalBatch(entries, "end")]
 
-        state = ErrorState(database)
-        reporter = DailyReporter(database, zone=timezone.utc)
-        mailer.reset_mock(side_effect=True)
-        deadline = NOW + pause * SECOND
+    def poll(self, now=NOW, patterns=()):
+        monitor.poll(self.db, self.reader, self.mailer, patterns, now)
 
-        def deliver_other(now):
-            if first == "alert":
-                return reporter.deliver(reader, mailer, clock=lambda: now)
-            return state.deliver_alerts(mailer, clock=lambda: now)
+    def test_batch_dedup_and_no_log_text_in_database(self):
+        self.records(entry(at=NOW-1), entry(at=NOW-2), entry("ERROR second", container="other", at=NOW-3))
+        self.poll()
+        self.mailer.send.assert_called_once()
+        subject, body = self.mailer.send.call_args.args
+        self.assertIn("3 error", subject)
+        self.assertIn("Occurrences: 2", body)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fingerprint").fetchone()[0], 2)
+        self.assertNotIn("storage unavailable", "\n".join(self.db.iterdump()))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0], 2)
 
-        self.assertFalse(deliver_other(deadline - 1))
-        mailer.send.assert_not_called()
-        self.assertTrue(deliver_other(deadline))
-        mailer.send.assert_called_once()
+    def test_repeat_cooldown_and_rate_limit(self):
+        self.records(entry(at=NOW-1))
+        self.poll()
+        self.poll(NOW + MINUTE)
+        self.assertEqual(self.mailer.send.call_count, 1)
+        self.records(entry(at=NOW+5*MINUTE-1))
+        self.poll(NOW+5*MINUTE)
+        self.assertEqual(self.mailer.send.call_count, 1)
+        self.records(entry(at=NOW+15*MINUTE-1))
+        self.poll(NOW+15*MINUTE)
+        self.assertEqual(self.mailer.send.call_count, 2)
 
-    def test_runs_alert_and_report_delivery_and_commits_both_checkpoints(self):
-        stop = Event()
-        alert_accepted = Event()
-        reader = Mock()
-        alert_mailer = Mock()
-        report_mailer = Mock()
-        record = entry("ERROR monitor fixture", cursor="live", at=time.time_ns() // 1_000)
+    def test_failed_email_is_not_retried(self):
+        self.records(entry(at=NOW-1))
+        self.mailer.send.side_effect = MailError("unavailable")
+        self.poll()
+        self.records()
+        self.poll(NOW+5*MINUTE)
+        self.assertEqual(self.mailer.send.call_count, 1)
+        self.assertEqual(monitor.checkpoint(self.db, "poll"), NOW+5*MINUTE)
 
-        def live_read(cursor):
-            self.assertNotIn("GRAPH_CLIENT_SECRET", os.environ)
-            return JournalBatch((record,) if cursor is None else (), record.cursor)
+    def test_ignore_list_applies_to_alerts_and_reports(self):
+        self.records(entry(container="caddy", at=NOW-1), entry("ERROR app", container="app", at=NOW-2))
+        self.poll(patterns=("cad*",))
+        self.assertIn("ERROR app", self.mailer.send.call_args.args[1])
+        self.assertNotIn("caddy", self.mailer.send.call_args.args[1])
+        monitor.report(self.db, self.reader, self.mailer, ("cad*",), NOW)
+        self.assertNotIn("caddy", self.mailer.send.call_args.args[1])
+        self.assertIn("app: 1", self.mailer.send.call_args.args[1])
 
-        def daily_read(start, end):
-            if not alert_accepted.wait(3):
-                stop.set()
-                raise AssertionError("The live alert did not run during the daily scan")
-            return [JournalBatch((), "quiet")]
+    def test_report_sends_once_even_on_failure_and_no_errors(self):
+        self.records()
+        self.mailer.send.side_effect = MailError("unavailable")
+        monitor.report(self.db, self.reader, self.mailer, (), NOW)
+        monitor.report(self.db, self.reader, self.mailer, (), NOW+MINUTE)
+        self.mailer.send.assert_called_once()
+        self.assertIn("occurrences: 0", self.mailer.send.call_args.args[1])
 
-        reader.read.side_effect = live_read
-        reader.read_window.side_effect = daily_read
-        alert_mailer.send.side_effect = lambda subject, body: alert_accepted.set()
-        report_mailer.send.side_effect = lambda subject, body: stop.set()
-        temp = self.enterContext(TemporaryDirectory())
-        state_dir = Path(temp) / "state"
-        with (
-            patch.dict(os.environ, {"GRAPH_CLIENT_SECRET": "test-secret"}),
-            patch("monitor.GraphMailer.from_env", side_effect=[alert_mailer, report_mailer]),
-            patch("monitor.JournalReader", return_value=reader),
-        ):
-            monitor.run(state_dir, stop)
-        alert_mailer.send.assert_called_once()
-        report_mailer.send.assert_called_once()
-        self.assertIn("monitor fixture", alert_mailer.send.call_args.args[1])
-        self.assertIn("No errors detected.", report_mailer.send.call_args.args[1])
-        with closing(sqlite3.connect(state_dir / "state.sqlite")) as db:
-            self.assertEqual(db.execute("SELECT cursor FROM journal_cursor").fetchone()[0], "live")
-            self.assertGreater(db.execute("SELECT through_us FROM daily_report_checkpoint").fetchone()[0], 0)
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM daily_report_outbox").fetchone()[0], 0)
+    def test_rolling_cleanup_and_inactivity_reset(self):
+        self.records(entry(at=NOW-1))
+        self.poll()
+        self.records(entry(at=NOW+DAY))
+        self.poll(NOW+DAY+1)
+        self.assertEqual(self.mailer.send.call_count, 2)
+        self.records()
+        self.poll(NOW+9*DAY)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fingerprint").fetchone()[0], 0)
 
-    def test_poll_catch_up_is_bounded_and_journal_errors_are_logged(self):
-        state = Mock()
-        reader = Mock()
-        state.poll.return_value = JournalBatch((), "busy", has_more=True)
-        self.assertTrue(monitor._poll(reader, state, Event()))
-        self.assertEqual(state.poll.call_count, monitor._MAX_BATCHES_PER_CYCLE)
-        state.poll.side_effect = JournalReadError("journal unavailable")
-        with self.assertLogs("monitor", level="WARNING") as logs:
-            self.assertFalse(monitor._poll(reader, state, Event()))
-        self.assertIn("journal unavailable", logs.output[0])
+    def test_group_limit_bounds_details_without_dropping_counts(self):
+        self.records(entry("ERROR a", at=NOW-1), entry("ERROR b", at=NOW-2))
+        with patch.object(monitor, "MAX_GROUPS", 1):
+            self.poll()
+        self.assertIn("2 error", self.mailer.send.call_args.args[0])
+        self.assertIn("without individual details: 1", self.mailer.send.call_args.args[1])
+
+    def test_repeated_error_eventually_reports_only(self):
+        for minutes in (0, 15, 75, 435, 795):
+            now = NOW+minutes*MINUTE
+            self.records(entry(at=now-1))
+            self.poll(now)
+        self.assertEqual(self.mailer.send.call_count, 4)

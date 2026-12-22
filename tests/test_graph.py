@@ -5,8 +5,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs
 from unittest.mock import patch
 
-from graph_mail import GraphMailer, MailError, retry_delay_us
-from tests.support import OfflineTestCase, SECOND
+from graph_mail import GraphMailer, MailError
+from tests.support import OfflineTestCase
 
 
 def response(status, data=b""):
@@ -54,37 +54,22 @@ class GraphTests(OfflineTestCase):
             "toRecipients": [{"emailAddress": {"address": "recipient@example.invalid"}}],
         })
 
-    def test_refreshes_token_before_expiry_and_once_on_401(self):
-        self.http.side_effect = [token("initial"), response(202), token("second"), http_error(401),
-                                 token("third"), response(202)]
-        self.mailer.send("alert", "first")
-        self.clock.return_value += 3540
+    def test_no_retry_on_failed_email_and_refresh_on_next_attempt(self):
+        self.http.side_effect = [token("initial"), http_error(401), token("second"), response(202)]
+        with self.assertRaisesRegex(MailError, "HTTP 401"):
+            self.mailer.send("alert", "first")
+        self.assertEqual(self.http.call_count, 2)
         self.mailer.send("alert", "second")
-        calls = [call.args[0] for call in self.http.call_args_list]
-        self.assertEqual([calls[index].get_header("Authorization") for index in (1, 3, 5)],
-                         ["Bearer initial", "Bearer second", "Bearer third"])
+        self.assertEqual(self.http.call_count, 4)
 
-    def test_graph_errors_classified_without_disclosing_response_bodies(self):
-        self.http.side_effect = [
-            token(), http_error(429, "360"), http_error(503),
-            http_error(403), URLError("private network detail"),
-        ]
-        for status, transient, delay in ((429, True, 360), (503, True, 0), (403, False, 0), (None, True, 0)):
-            with self.subTest(status=status):
-                with self.assertRaises(MailError) as failure:
-                    self.mailer.send("alert", "test confidential body")
-                error = failure.exception
-                self.assertEqual((error.status, error.transient, error.retry_after), (status, transient, delay))
-                self.assertNotIn("private", str(error))
-                self.assertNotIn("confidential", str(error))
-
-    def test_token_failure_never_attempts_sendmail(self):
-        self.http.side_effect = [http_error(429, "Thu, 01 Jan 1970 00:01:00 GMT")]
-        with patch("graph_mail.time.time", return_value=10):
-            with self.assertRaisesRegex(MailError, "token endpoint") as failure:
-                self.mailer.send("alert", "body")
-        self.assertEqual(failure.exception.retry_after, 50)
-        self.http.assert_called_once()
+    def test_errors_do_not_disclose_response_body(self):
+        self.http.side_effect = [token(), http_error(429), http_error(503),
+                                 http_error(403), URLError("private network detail")]
+        for _ in range(4):
+            with self.assertRaises(MailError) as failure:
+                self.mailer.send("alert", "test confidential body")
+            self.assertNotIn("private", str(failure.exception))
+            self.assertNotIn("confidential", str(failure.exception))
 
     def test_malformed_token_and_unexpected_send_success_status_are_failures(self):
         self.http.side_effect = [response(200, b"not-json"), token(), response(200)]
@@ -93,9 +78,3 @@ class GraphTests(OfflineTestCase):
         with self.assertRaisesRegex(MailError, "Unexpected HTTP 200"):
             self.mailer.send("alert", "body")
 
-    def test_retry_backoff_is_bounded_and_honors_longer_server_delay(self):
-        self.assertEqual(retry_delay_us(1), 60 * SECOND)
-        self.assertEqual(retry_delay_us(2), 120 * SECOND)
-        self.assertEqual(retry_delay_us(20), 3600 * SECOND)
-        self.assertEqual(retry_delay_us(1, MailError("403", transient=False)), 3600 * SECOND)
-        self.assertEqual(retry_delay_us(1, MailError("429", retry_after=7200)), 7200 * SECOND)
